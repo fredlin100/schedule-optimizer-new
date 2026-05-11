@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>好吧來排班</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    :root {
+      --shift-d: #cfe2ff;
+      --shift-e: #d1e7dd;
+      --shift-n: #e2d9f3;
+      --shift-o: #f8d7da;
+    }
+    body { background: #f8f9fa; }
+    .shift-D     { background: var(--shift-d); color: #084298; font-weight: 600; }
+    .shift-E     { background: var(--shift-e); color: #0a3622; font-weight: 600; }
+    .shift-N     { background: var(--shift-n); color: #432874; font-weight: 600; }
+    .shift-O     { background: var(--shift-o); color: #842029; font-weight: 600; }
+    .shift-empty { color: #adb5bd; }
+
+    #schedule-table-wrapper { overflow-x: auto; max-width: 100%; }
+    #schedule-table th, #schedule-table td {
+      white-space: nowrap; text-align: center;
+      padding: 4px 8px; font-size: 0.82rem;
+    }
+    #schedule-table th.sticky-col,
+    #schedule-table td.sticky-col {
+      position: sticky; left: 0; z-index: 2; background: #fff;
+    }
+    #schedule-table th.sticky-col { z-index: 3; background: #e9ecef; }
+
+    .legend-box {
+      display: inline-block; width: 14px; height: 14px;
+      border-radius: 3px; vertical-align: middle; margin-right: 4px;
+    }
+    .penalty-total { font-size: 1.5rem; font-weight: 700; color: #dc3545; }
+    .penalty-card  { border-left: 4px solid #0d6efd; }
+    @media (min-width: 992px) {
+      .gurobi-ref-col { border-left: 1px solid #dee2e6; }
+    }
+
+    /* ── 違規底色（覆蓋班別底色）─────────────────── */
+    .viol-transition    { background: #ff5252 !important; color: #fff !important; }
+    .viol-consec        { background: #ff9800 !important; color: #fff !important; }
+    .viol-default-shift { background: #ffd600 !important; color: #333 !important; }
+    .viol-single-off    { background: #40c4ff !important; color: #01579b !important; }
+
+    /* ── 列層級違規：名稱格加色塊邊框 ────────────── */
+    .row-has-viol { position: relative; }
+    .row-viol-dot {
+      display: inline-block; width: 8px; height: 8px;
+      border-radius: 50%; vertical-align: middle;
+      margin-left: 4px; flex-shrink: 0;
+    }
+    .dot-monthly  { background: #e91e63; }
+    .dot-weekend  { background: #9c27b0; }
+    .dot-rest     { background: #ff5722; }
+
+    /* 進度區塊 */
+    #progress-section { display: none; }
+    #progress-log {
+      height: 180px; overflow-y: auto;
+      background: #212529; color: #a8ff78;
+      font-family: monospace; font-size: 0.78rem;
+      padding: 8px 12px; border-radius: 6px;
+    }
+    #progress-log .log-line { line-height: 1.6; }
+
+    /* 上傳列：與檔案選擇欄標題／輸入框垂直對齊 */
+    .upload-controls-row > [class*="col-"] > .form-label:first-child {
+      min-height: 1.5rem;
+    }
+  </style>
+</head>
+<body>
+<div class="container-fluid py-4 px-4">
+  <h1 class="h3 mb-1 fw-bold">好吧來排班</h1>
+  <p class="text-muted mb-4"></p>
+
+  {# ── 錯誤提示（伺服器端） ── #}
+  {% if error %}
+  <div class="alert alert-danger" role="alert">
+    <strong>錯誤：</strong>{{ error }}
+  </div>
+  {% endif %}
+  
+  {# ── 上傳表單 ── #}
+  <div class="card shadow-sm mb-4">
+    <div class="card-body">
+      <h2 class="h5 card-title mb-3">上傳資料</h2>
+      <form id="schedule-form" enctype="multipart/form-data">
+        {# name 放在 hidden，避免父層 d-none 時部分環境未送出欄位 #}
+        <input type="hidden" name="stop_threshold" id="stop_threshold_hidden" value="">
+        <div class="row g-3 align-items-start upload-controls-row">
+
+          <div class="col-12 col-md-3 col-lg-3">
+            <label for="shift_csv" class="form-label fw-semibold">班別需求 CSV</label>
+            <input class="form-control" type="file" id="shift_csv" name="shift_csv" accept=".csv" required>
+            <div class="form-text">例如：Shift_Demand.csv</div>
+          </div>
+
+          <div class="col-12 col-md-3 col-lg-3">
+            <label for="staff_csv" class="form-label fw-semibold">工程師清單 CSV</label>
+            <input class="form-control" type="file" id="staff_csv" name="staff_csv" accept=".csv" required>
+            <div class="form-text">例如：Engineer_List.csv</div>
+          </div>
+
+          <div class="col-12 col-md-2 col-lg-2" id="col-algorithm">
+            <label for="algorithm" class="form-label fw-semibold">排班算法</label>
+            <select class="form-select" id="algorithm" name="algorithm">
+              {% for algo in algorithms %}
+              <option value="{{ algo.key }}">{{ algo.name }}</option>
+              {% endfor %}
+            </select>
+            <div class="form-text">&nbsp;</div>
+          </div>
+
+          <div class="col-12 col-md-2 col-lg-2 d-none" id="col-stop-threshold">
+            <label for="stop_threshold_ui" class="form-label fw-semibold">停止閾值</label>
+            <input class="form-control" type="text" id="stop_threshold_ui"
+                   inputmode="decimal" placeholder="選填" autocomplete="off">
+            <div class="form-text">最佳分數 ≤ 此值時提前停止；未填則用程式預設（約 0.61）</div>
+          </div>
+
+          <div class="col-12 col-md-2 col-lg-2" id="col-submit">
+            <label class="form-label fw-semibold user-select-none text-transparent" aria-hidden="true">.</label>
+            <div class="d-grid">
+              <button id="submit-btn" type="submit" class="btn btn-primary">
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor"
+                     class="bi bi-play-fill me-1" viewBox="0 0 16 16">
+                  <path d="M11.596 8.697l-6.363 3.692A.5.5 0 0 1 4.5 12V4a.5.5 0 0 1 .733-.441l6.363 3.692a.5.5 0 0 1 0 .882z"/>
+                </svg>
+                開始排班
+              </button>
+            </div>
+            <div class="form-text">&nbsp;</div>
+          </div>
+
+        </div>
+      </form>
+    </div>
+  </div>
+
+  {# ── 執行進度（JS 控制顯示） ── #}
+  <div id="progress-section" class="card shadow-sm mb-4">
+    <div class="card-body">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h2 id="progress-card-title" class="h5 card-title mb-0">算法進度</h2>
+        <span id="progress-label" class="text-muted small">準備中…</span>
+      </div>
+      <div id="progress-bar-wrap" class="progress mb-3" style="height: 20px;">
+        <div id="progress-bar" class="progress-bar progress-bar-striped progress-bar-animated"
+             role="progressbar" style="width: 0%">0%</div>
+      </div>
+      <div id="progress-log"></div>
+      <div id="js-error" class="alert alert-danger mt-3 d-none"></div>
+    </div>
+  </div>
+
+  {# ── 懲罰分析 + Gurobi 參考（右欄） ── #}
+  {% if penalty %}
+  <div class="card shadow-sm mb-4 penalty-card">
+    <div class="card-body">
+      <div class="row g-3 align-items-start">
+        <div class="col-12 col-lg-6">
+          <h2 class="h6 fw-semibold mb-2">{{ algorithm_name or '排班演算法' }}</h2>
+          <div class="d-flex align-items-center gap-4 flex-wrap">
+            <div>
+              <div class="text-muted small mb-1">總懲罰分數</div>
+              <div class="penalty-total">{{ penalty.total }}</div>
+            </div>
+            <div class="vr d-none d-md-block"></div>
+            <div class="flex-grow-1">
+              <table class="table table-sm table-borderless mb-0 small">
+                <thead class="text-muted">
+                  <tr>
+                    <th>懲罰項目</th>
+                    <th class="text-end">權重</th>
+                    <th class="text-end">分項分數</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>連續上班 ≥6 天</td>
+                    <td class="text-end">1.0 / 次</td>
+                    <td class="text-end {% if penalty.consecutive_6 > 0 %}text-danger fw-semibold{% endif %}">{{ penalty.consecutive_6 }}</td>
+                  </tr>
+                  <tr>
+                    <td>班別轉換違規（N→D / N→E / E→D）</td>
+                    <td class="text-end">1.0 / 次</td>
+                    <td class="text-end {% if penalty.transition > 0 %}text-danger fw-semibold{% endif %}">{{ penalty.transition }}</td>
+                  </tr>
+                  <tr>
+                    <td>違反預設班別</td>
+                    <td class="text-end">0.2 / 人天</td>
+                    <td class="text-end {% if penalty.default_shift > 0 %}text-warning fw-semibold{% endif %}">{{ penalty.default_shift }}</td>
+                  </tr>
+                  <tr>
+                    <td>連續休假段數 &lt;2</td>
+                    <td class="text-end">0.1 / 缺段</td>
+                    <td class="text-end {% if penalty.rest_blocks > 0 %}text-warning fw-semibold{% endif %}">{{ penalty.rest_blocks }}</td>
+                  </tr>
+                  <tr>
+                    <td>月休 &lt;9 天</td>
+                    <td class="text-end">0.1 / 缺天</td>
+                    <td class="text-end {% if penalty.monthly_off > 0 %}text-warning fw-semibold{% endif %}">{{ penalty.monthly_off }}</td>
+                  </tr>
+                  <tr>
+                    <td>周末休 &lt;4 天</td>
+                    <td class="text-end">0.1 / 缺天</td>
+                    <td class="text-end {% if penalty.weekend_off > 0 %}text-warning fw-semibold{% endif %}">{{ penalty.weekend_off }}</td>
+                  </tr>
+                  <tr>
+                    <td>單休1日（孤立單日排休）</td>
+                    <td class="text-end">0.1 / 次</td>
+                    <td class="text-end {% if penalty.single_off > 0 %}text-warning fw-semibold{% endif %}">{{ penalty.single_off }}</td>
+                  </tr>
+                  <tr class="text-muted">
+                    <td>需求未達標（內部）</td>
+                    <td class="text-end">50 / 缺人</td>
+                    <td class="text-end {% if penalty.demand > 0 %}text-danger fw-semibold{% endif %}">{{ penalty.demand }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="col-12 col-lg-6 gurobi-ref-col pt-3 pt-lg-0">
+          <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+            <h2 class="h6 mb-0 fw-semibold">Gurobi 驗證</h2>
+            {% if job_id %}
+            <button type="button" id="btn-gurobi-verify" class="btn btn-outline-primary btn-sm">
+              以 Gurobi 驗證
+            </button>
+            {% endif %}
+          </div>
+          <div id="gurobi-verify-result" class="small">
+            {% if job_id %}
+            <p class="text-muted small mb-0">點擊「以 Gurobi 驗證」以取得 MIP 參考分項與總分對照（需本機 Gurobi／gurobipy）。</p>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+
+  {# ── 排班結果 ── #}
+  {% if grid is not none %}
+  <div class="card shadow-sm">
+    <div class="card-body">
+      <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+        <h2 class="h5 card-title mb-0">排班結果</h2>
+        <div class="d-flex gap-2 align-items-center flex-wrap">
+          <div class="d-flex align-items-center gap-3 me-2 small flex-wrap">
+            <strong class="text-muted">班別：</strong>
+            <span><span class="legend-box" style="background:var(--shift-d);"></span>日班 D</span>
+            <span><span class="legend-box" style="background:var(--shift-e);"></span>午班 E</span>
+            <span><span class="legend-box" style="background:var(--shift-n);"></span>晚班 N</span>
+            <span><span class="legend-box" style="background:var(--shift-o);"></span>休假 O</span>
+            <span class="ms-2 border-start ps-2">
+              <strong class="text-muted">違規底色：</strong>
+            </span>
+            <span><span class="legend-box viol-transition" style="opacity:.85"></span>班別轉換違規</span>
+            <span><span class="legend-box viol-consec"     style="opacity:.85"></span>連續上班≥6天</span>
+            <span><span class="legend-box viol-default-shift" style="opacity:.85"></span>違反預設班別</span>
+            <span><span class="legend-box viol-single-off" style="opacity:.85"></span>單休1日</span>
+            <span class="ms-2 border-start ps-2">
+              <strong class="text-muted">列違規：</strong>
+            </span>
+            <span><span class="row-viol-dot dot-monthly"></span>月休&lt;9</span>
+            <span><span class="row-viol-dot dot-weekend"></span>周末休&lt;4</span>
+            <span><span class="row-viol-dot dot-rest"></span>休假段&lt;2</span>
+          </div>
+          {% if job_id %}
+          <a href="{{ url_for('download_csv', job_id=job_id) }}" class="btn btn-sm btn-outline-success">↓ 下載 CSV</a>
+          <a href="{{ url_for('download_xlsx', job_id=job_id) }}" class="btn btn-sm btn-success">↓ 下載 XLSX</a>
+          {% endif %}
+        </div>
+      </div>
+
+      <div id="schedule-table-wrapper">
+        <table id="schedule-table" class="table table-bordered table-sm mb-0">
+          <thead class="table-light">
+            <tr>
+              <th class="sticky-col">人員</th>
+              <th>班別群組</th>
+              {% for d in dates %}
+              <th{% if is_weekend and is_weekend.get(d) %} style="background:#ff0000;color:#fff;"{% endif %}>{{ d }}</th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for eng, row in grid.iterrows() %}
+            {% set rflags = row_flags[eng] if row_flags and eng in row_flags else [] %}
+            <tr>
+              <td class="sticky-col fw-semibold row-has-viol">
+                {{ eng }}
+                {% if 'monthly_off' in rflags %}
+                  <span class="row-viol-dot dot-monthly" title="月休不足9天"></span>
+                {% endif %}
+                {% if 'weekend_off' in rflags %}
+                  <span class="row-viol-dot dot-weekend" title="周末休不足4天"></span>
+                {% endif %}
+                {% if 'rest_blocks' in rflags %}
+                  <span class="row-viol-dot dot-rest"    title="連續休假段數不足2段"></span>
+                {% endif %}
+              </td>
+              <td>{{ row.get('班別群組', '') }}</td>
+              {% for d in dates %}
+              {% set val = row.get(d, '') %}
+              {% set css = cell_classes[eng][d] if cell_classes and eng in cell_classes and d in cell_classes[eng] else ('shift-' + val if val in ('D','E','N','O') else 'shift-empty') %}
+              {% set tip = cell_titles[eng][d]  if cell_titles  and eng in cell_titles  and d in cell_titles[eng]  else '' %}
+              <td class="{{ css }}"{% if tip %} title="{{ tip }}"{% endif %}>
+                {{ val if val else 'O' }}
+              </td>
+              {% endfor %}
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+
+    </div>
+  </div>
+  {% endif %}
+
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+<script type="application/json" id="schedule-page-data">{{ {'job_id': job_id, 'algorithm_name': algorithm_name} | tojson }}</script>
+<script>
+  const PAGE_DATA = JSON.parse(document.getElementById('schedule-page-data').textContent);
+  const JOB_ID = PAGE_DATA.job_id;
+  const ALGO_NAME = PAGE_DATA.algorithm_name || '排班演算法';
+  const form       = document.getElementById('schedule-form');
+  const submitBtn  = document.getElementById('submit-btn');
+  const algorithmSelect = document.getElementById('algorithm');
+  const colAlgorithm = document.getElementById('col-algorithm');
+  const colStopThreshold = document.getElementById('col-stop-threshold');
+  const colSubmit = document.getElementById('col-submit');
+  const GA_CPSAT_VALUE = 'ga_cpsat';
+
+  function syncStopThresholdHidden() {
+    const hidden = document.getElementById('stop_threshold_hidden');
+    const ui = document.getElementById('stop_threshold_ui');
+    if (!hidden || !ui || !algorithmSelect) return;
+    if (algorithmSelect.value === GA_CPSAT_VALUE) {
+      hidden.value = ui.value.trim();
+    } else {
+      hidden.value = '';
+    }
+  }
+
+  function syncAlgorithmRowLayout() {
+    if (!algorithmSelect || !colAlgorithm || !colStopThreshold || !colSubmit) return;
+    const isGaCpsat = algorithmSelect.value === GA_CPSAT_VALUE;
+    colStopThreshold.classList.toggle('d-none', !isGaCpsat);
+    if (isGaCpsat) {
+      colAlgorithm.className = 'col-12 col-md-2 col-lg-2';
+      colSubmit.className = 'col-12 col-md-2 col-lg-2';
+    } else {
+      colAlgorithm.className = 'col-12 col-md-3 col-lg-3';
+      colSubmit.className = 'col-12 col-md-3 col-lg-3';
+    }
+    syncStopThresholdHidden();
+  }
+  if (algorithmSelect) {
+    algorithmSelect.addEventListener('change', syncAlgorithmRowLayout);
+    syncAlgorithmRowLayout();
+  }
+  const stopThresholdUi = document.getElementById('stop_threshold_ui');
+  if (stopThresholdUi) {
+    stopThresholdUi.addEventListener('input', syncStopThresholdHidden);
+  }
+  const progressSec = document.getElementById('progress-section');
+  const progressTitle = document.getElementById('progress-card-title');
+  const progressBar = document.getElementById('progress-bar');
+  const progressLbl = document.getElementById('progress-label');
+  const progressLog = document.getElementById('progress-log');
+  const jsError     = document.getElementById('js-error');
+  const btnGurobi   = document.getElementById('btn-gurobi-verify');
+  const gurobiResultEl = document.getElementById('gurobi-verify-result');
+  const progressBarWrap = document.getElementById('progress-bar-wrap');
+  const RUN_LOG_SS_PREFIX = 'schedule_optimizer_run_log_';
+
+  /** 進行中顯示進度條與右側百分比文字；完成後隱藏，僅保留日誌。 */
+  function setProgressMeterVisible(visible) {
+    if (progressBarWrap) progressBarWrap.classList.toggle('d-none', !visible);
+    if (progressLbl) progressLbl.classList.toggle('d-none', !visible);
+  }
+
+  function appendLog(text) {
+    const line = document.createElement('div');
+    line.className = 'log-line';
+    line.textContent = text;
+    progressLog.appendChild(line);
+    progressLog.scrollTop = progressLog.scrollHeight;
+  }
+
+  /** 從首頁跳轉結果頁後，還原剛才一般演算法的日誌 HTML。 */
+  function restoreRunLogFromStorage(jobId) {
+    if (!jobId || !progressSec || !progressLog) return;
+    try {
+      const key = RUN_LOG_SS_PREFIX + jobId;
+      const html = sessionStorage.getItem(key);
+      if (!html) return;
+      sessionStorage.removeItem(key);
+      progressSec.style.display = 'block';
+      setProgressMeterVisible(false);
+      progressTitle.textContent = '算法進度';
+      progressLog.innerHTML = html;
+      progressLog.scrollTop = progressLog.scrollHeight;
+    } catch (err) { /* sessionStorage 不可用時略過 */ }
+  }
+  restoreRunLogFromStorage(JOB_ID);
+
+  function setProgress(pct, label) {
+    progressBar.style.width = pct + '%';
+    progressBar.textContent = pct + '%';
+    progressLbl.textContent = label;
+  }
+
+  function escapeHtml(s) {
+    if (s === null || s === undefined) return '';
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function tdEndClass(v, kind) {
+    const n = Number(v);
+    if (kind === 'danger') return n > 0 ? 'text-end text-danger fw-semibold' : 'text-end';
+    if (kind === 'warn') return n > 0 ? 'text-end text-warning fw-semibold' : 'text-end';
+    return 'text-end';
+  }
+
+  function renderGurobiResult(msg) {
+    if (!gurobiResultEl) return;
+    const gw = (msg.breakdown_gurobi && msg.breakdown_gurobi.weighted) ? msg.breakdown_gurobi.weighted : {};
+    const ap = msg.algo_penalty;
+    const deltaPct = msg.delta_pct;
+    const deltaPctStr = (deltaPct === null || deltaPct === undefined)
+      ? '—'
+      : (deltaPct + ' %');
+
+    const row = function (label, weight, av, gv, algoKind, grbKind) {
+      return '<tr><td>' + label + '</td><td class="text-end">' + weight + '</td><td class="' + tdEndClass(av, algoKind) + '">' + escapeHtml(String(av)) + '</td><td class="' + tdEndClass(gv, grbKind || algoKind) + '">' + escapeHtml(String(gv)) + '</td></tr>';
+    };
+
+    gurobiResultEl.innerHTML =
+      '<div class="flex-grow-1">' +
+      '<table class="table table-sm table-borderless mb-0 small">' +
+      '<thead class="text-muted"><tr><th>懲罰項目</th><th class="text-end">權重</th><th class="text-end">' + escapeHtml(ALGO_NAME) + '</th><th class="text-end">Gurobi 參考</th></tr></thead>' +
+      '<tbody>' +
+      row('連續上班 ≥6 天', '1.0 / 次', ap.consecutive_6, gw.consecutive_6, 'danger', 'danger') +
+      row('班別轉換違規（N→D / N→E / E→D）', '1.0 / 次', ap.transition, gw.transition, 'danger', 'danger') +
+      row('違反預設班別', '0.2 / 人天', ap.default_shift, gw.default_shift, 'warn', 'warn') +
+      row('連續休假段數 &lt;2', '0.1 / 缺段', ap.rest_blocks, gw.rest_blocks, 'warn', 'warn') +
+      row('月休 &lt;9 天', '0.1 / 缺天', ap.monthly_off, gw.monthly_off, 'warn', 'warn') +
+      row('周末休 &lt;4 天', '0.1 / 缺天', ap.weekend_off, gw.weekend_off, 'warn', 'warn') +
+      row('單休1日（孤立單日排休）', '0.1 / 次', ap.single_off, gw.single_off, 'warn', 'warn') +
+      '<tr class="text-muted"><td>需求未達標（內部）</td><td class="text-end">50 / 缺人</td><td class="' + tdEndClass(ap.demand, 'danger') + '">' + escapeHtml(String(ap.demand)) + '</td><td class="text-end">—</td></tr>' +
+      '<tr class="border-top">' +
+      '<th scope="row" colspan="3" class="text-end text-primary fw-normal">總懲罰分數</th>' +
+      '<td class="text-end penalty-total text-primary">' + escapeHtml(Number(ap.total).toFixed(1)) + '</td>' +
+      '</tr>' +
+      '</tbody></table>' +
+      '<table class="table table-sm table-borderless mb-0 small mt-3 pt-3 border-top">' +
+      '<tbody>' +
+      '<tr><th scope="row" class="text-muted fw-normal">Gurobi 參考目標值</th><td class="text-end penalty-total text-danger">' + escapeHtml(Number(msg.gurobi_obj).toFixed(1)) + '</td></tr>' +
+      '<tr><th scope="row" class="text-muted fw-normal">差距（演算法 − Gurobi）</th><td class="text-end fw-semibold">' + escapeHtml(Number(msg.delta).toFixed(1)) + ' <span class="text-muted fw-normal">（約 ' + escapeHtml(deltaPctStr) + '）</span></td></tr>' +
+      '</tbody></table>' +
+      '</div>';
+  }
+
+  async function runGurobiVerify() {
+    if (!JOB_ID) return;
+    progressSec.style.display = 'block';
+    progressTitle.textContent = 'Gurobi 參考求解';
+    progressLog.innerHTML = '';
+    jsError.classList.add('d-none');
+    jsError.textContent = '';
+    setProgressMeterVisible(true);
+    setProgress(50, 'Gurobi 求解中…');
+    btnGurobi.disabled = true;
+
+    let response;
+    try {
+      response = await fetch('/verify_gurobi/' + JOB_ID, { method: 'POST' });
+    } catch (err) {
+      jsError.textContent = '連線失敗：' + err.message;
+      jsError.classList.remove('d-none');
+      btnGurobi.disabled = false;
+      progressTitle.textContent = '算法進度';
+      setProgressMeterVisible(false);
+      return;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        let msg;
+        try { msg = JSON.parse(line.slice(6)); } catch { continue; }
+
+        if (msg.type === 'progress' && msg.message) {
+          appendLog(msg.message);
+        } else if (msg.type === 'done') {
+          appendLog('✓ 參考求解完成。');
+          setProgressMeterVisible(false);
+          renderGurobiResult(msg);
+          btnGurobi.disabled = false;
+          progressTitle.textContent = '算法進度';
+        } else if (msg.type === 'error') {
+          jsError.textContent = '錯誤：' + msg.message;
+          jsError.classList.remove('d-none');
+          appendLog('✗ ' + msg.message);
+          btnGurobi.disabled = false;
+          progressTitle.textContent = '算法進度';
+          setProgressMeterVisible(false);
+        }
+      }
+    }
+  }
+
+  if (btnGurobi && JOB_ID) {
+    btnGurobi.addEventListener('click', function () { runGurobiVerify(); });
+  }
+
+  form.addEventListener('submit', async function (e) {
+    e.preventDefault();
+    syncStopThresholdHidden();
+
+    // 重置 UI
+    progressSec.style.display = 'block';
+    progressTitle.textContent = '算法進度';
+    progressLog.innerHTML = '';
+    jsError.classList.add('d-none');
+    jsError.textContent = '';
+    setProgressMeterVisible(true);
+    setProgress(0, '初始化中…');
+    submitBtn.disabled = true;
+
+    const formData = new FormData(form);
+    let response;
+    try {
+      response = await fetch('/run', { method: 'POST', body: formData });
+    } catch (err) {
+      jsError.textContent = '連線失敗：' + err.message;
+      jsError.classList.remove('d-none');
+      submitBtn.disabled = false;
+      setProgressMeterVisible(false);
+      return;
+    }
+
+    const reader  = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();   // 保留未完成行
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        let msg;
+        try { msg = JSON.parse(line.slice(6)); } catch { continue; }
+
+        if (msg.type === 'progress') {
+          if (msg.message) {
+            appendLog(msg.message);
+            if (msg.phase === 'gurobi') {
+              setProgress(50, 'Gurobi 求解中…');
+            }
+          } else {
+            const pct = Math.round(msg.gen / msg.total * 100);
+            if (msg.run_id !== undefined) {
+              setProgress(pct, `第 ${msg.run_id} / ${msg.total_runs} 輪，第 ${msg.gen_in_run} / ${msg.gens_per_run} 代`);
+              appendLog(`[第 ${msg.run_id} / ${msg.total_runs} 輪，第 ${String(msg.gen_in_run).padStart(3, ' ')} / ${msg.gens_per_run} 代]  最佳懲罰 = ${msg.fitness}`);
+            } else {
+              setProgress(pct, `第 ${msg.gen} / ${msg.total} 代`);
+              appendLog(`[第 ${String(msg.gen).padStart(3, ' ')} / ${msg.total} 代]  最佳懲罰 = ${msg.fitness}`);
+            }
+          }
+
+        } else if (msg.type === 'done') {
+          appendLog('✓ 演化完成，載入結果中…');
+          setProgressMeterVisible(false);
+          progressLog.scrollTop = progressLog.scrollHeight;
+          try {
+            sessionStorage.setItem(
+              RUN_LOG_SS_PREFIX + msg.job_id,
+              progressLog.innerHTML
+            );
+          } catch (err) { /* 略過 */ }
+          const jid = msg.job_id;
+          setTimeout(function () {
+            window.location.href = '/result/' + jid;
+          }, 800);
+
+        } else if (msg.type === 'error') {
+          jsError.textContent = '錯誤：' + msg.message;
+          jsError.classList.remove('d-none');
+          submitBtn.disabled = false;
+          setProgressMeterVisible(false);
+          break;
+        }
+      }
+    }
+  });
+</script>
+</body>
+</html>
